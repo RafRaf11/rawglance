@@ -27,7 +27,8 @@
 - **Browses the folder** with the arrow keys, in name order.
 - **Turns portrait photos** upright.
 - **Follows the system's light or dark setting**, or stays on the one you pick in the menu.
-- **Never writes to a photo.**
+- **Imports new photos from an SD card** into one folder per day.
+- **Never changes a photo**, and never writes to the card.
 
 ## How it works
 
@@ -38,6 +39,21 @@ the colours match the camera's screen.
 This also sets the limits: you see the camera's version of the photo, not the extra highlight and
 shadow detail in the raw data. Cameras that store only a small JPEG show just that, and the title
 bar then says "Small preview".
+
+## Importing from an SD card
+
+Plug in the card and press the card button (`Ctrl+I`). Rawglance lists the ARW photos you don't
+have yet, one line per day, and copies them into folders like `24.12.2026` inside the folder you
+choose. Photos you already have are skipped, wherever they are in that folder.
+
+- **New** means taken after the newest photo you have. Older ones that are missing are listed
+  separately and switched off, because you may have deleted them on purpose.
+- **The day is the one where your computer is.** A camera that stays on Munich time stamps an
+  evening in Los Angeles with the next day; the photo still lands in the right folder, as long as
+  the computer uses the local time zone when you import.
+- A photo appears in the folder only once it is complete, and never replaces another file.
+- JPEG, HEIF and video files are counted but **not copied**. Look at that line before you format
+  the card.
 
 ## Install
 
@@ -61,6 +77,7 @@ make it Rawglance, run `./install.sh --default`. `./install.sh --uninstall` remo
 | Previous / next photo | `←` / `→` |
 | First / last photo | `Home` / `End` |
 | Fullscreen | `F11` or `F`, `Esc` to leave |
+| Import from SD card | `Ctrl+I` |
 | Open / close | `Ctrl+O` / `Ctrl+W`, or drop files on the window |
 
 ## Tests

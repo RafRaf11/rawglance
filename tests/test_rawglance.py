@@ -8,7 +8,9 @@ import os
 import struct
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime
 
 sys.dont_write_bytecode = True
 source = os.path.join(os.path.dirname(__file__), "..", "rawglance.py")
@@ -107,6 +109,124 @@ class Browsing(Files):
             self.write(name)
         found = rawglance.photos_beside(os.path.join(self.folder, "DSC9.arw"))
         self.assertEqual([os.path.basename(p) for p in found], ["a.ARW", "DSC9.arw", "DSC10.ARW"])
+
+
+def dated(text, zone="+01:00", filler=0, fraction=None):
+    """An ARW with nothing but a capture time; `filler` changes its size."""
+    out = b"II*\0" + struct.pack("<I", 8) + struct.pack("<HHHIII", 1, 0x8769, 4, 1, 26, 0)
+    tags = [(0x9003, text.encode() + b"\0")] + ([(0x9011, zone.encode() + b"\0")] if zone else [])
+    tags += [(0x9291, fraction.encode() + b"\0")] if fraction else []
+    where = 26 + 2 + len(tags) * 12 + 4
+    out += struct.pack("<H", len(tags))
+    blob = b""
+    for tag, value in tags:
+        out += struct.pack("<HHII", tag, 2, len(value), where + len(blob))
+        blob += value
+    return out + struct.pack("<I", 0) + blob + b"x" * filler
+
+
+class Importing(Files):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.set_zone, os.environ.get("TZ"))
+        self.set_zone("America/Los_Angeles")
+        self.card = os.path.join(self.folder, "card")
+        self.photos = os.path.join(self.folder, "photos")
+        os.makedirs(os.path.join(self.card, "DCIM", "100MSDCF"))
+        os.makedirs(self.photos)
+
+    @staticmethod
+    def set_zone(zone):
+        os.environ.pop("TZ", None)
+        if zone:
+            os.environ["TZ"] = zone
+        time.tzset()
+
+    def on_card(self, name, data):
+        return self.write(os.path.join("card", "DCIM", "100MSDCF", name), data)
+
+    def in_folder(self, day, name, data):
+        os.makedirs(os.path.join(self.photos, day), exist_ok=True)
+        return self.write(os.path.join("photos", day, name), data)
+
+    def scan(self, last=None):
+        scan = rawglance.scan_cards([self.card], self.photos, last)
+        return [[os.path.basename(p.path) for p in found] for found in (scan.new, scan.older)] + [scan.others]
+
+    def day_of(self, path):
+        return rawglance.capture_time(path).strftime(rawglance.DAY)
+
+    def test_the_day_is_the_one_where_the_computer_is(self):
+        path = self.write("a.ARW", dated("2026:12:22 02:51:00"))
+        self.assertEqual(self.day_of(path), "21.12.2026")
+        self.set_zone("Europe/Berlin")
+        self.assertEqual(self.day_of(path), "22.12.2026")
+
+    def test_without_a_time_zone_the_camera_date_counts(self):
+        self.assertEqual(self.day_of(self.write("a.ARW", dated("2026:12:22 02:51:00", None))), "22.12.2026")
+
+    def test_a_photo_without_a_date_uses_the_file_date(self):
+        path = self.write("a.ARW", arw([jpeg(20, 20)]))
+        os.utime(path, (1.7e9, 1.7e9))
+        self.assertEqual(self.day_of(path), "14.11.2023")
+
+    def test_new_older_and_known_photos(self):
+        known = dated("2026:12:20 12:00:00")
+        self.in_folder("20.12.2026", "DSC2.ARW", known)
+        self.on_card("DSC2.ARW", known)
+        self.on_card("DSC1.ARW", dated("2026:12:19 12:00:00"))
+        self.on_card("DSC4.ARW", dated("2026:12:21 13:00:00"))
+        self.on_card("DSC3.ARW", dated("2026:12:21 12:00:00"))
+        self.on_card("DSC3.JPG", b"")
+        self.on_card(".DSC3.ARW", b"")
+        self.assertEqual(self.scan(), [["DSC3.ARW", "DSC4.ARW"], ["DSC1.ARW"], {"JPEG": 1}])
+
+    def test_everything_is_new_for_an_empty_or_missing_folder(self):
+        self.on_card("DSC1.ARW", dated("2026:12:19 12:00:00"))
+        self.assertEqual(self.scan()[0], ["DSC1.ARW"])
+        os.rmdir(self.photos)
+        self.assertEqual(self.scan()[0], ["DSC1.ARW"])
+
+    def test_a_deleted_import_does_not_come_back_as_new(self):
+        path = self.on_card("DSC5.ARW", dated("2026:12:21 12:00:00"))
+        self.assertEqual(self.scan(rawglance.capture_time(path))[:2], [[], ["DSC5.ARW"]])
+
+    def test_the_rest_of_a_burst_is_new(self):
+        first = dated("2026:12:21 12:00:00", fraction="100000")
+        self.in_folder("21.12.2026", "DSC1.ARW", first)
+        self.on_card("DSC1.ARW", first)
+        self.on_card("DSC2.ARW", dated("2026:12:21 12:00:00", fraction="190000"))
+        self.assertEqual(self.scan()[:2], [["DSC2.ARW"], []])
+
+    def copy(self, **options):
+        (photo,) = rawglance.scan_cards([self.card], self.photos).new
+        return rawglance.copy_photo(photo, self.photos, **options)
+
+    def test_copies_into_the_day_folder(self):
+        data = dated("2026:12:22 02:51:00", filler=9_000_000)
+        source = self.on_card("DSC1.ARW", data)
+        os.utime(source, (1.7e9, 1.7e9))
+        done = []
+        path = self.copy(progress=done.append)
+        self.assertEqual(path, os.path.join(self.photos, "21.12.2026", "DSC1.ARW"))
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), data)
+        self.assertEqual((sum(done), os.stat(path).st_mtime), (len(data), 1.7e9))
+        self.assertTrue(os.path.exists(source))
+        self.assertEqual(self.scan()[:2], [[], []])
+
+    def test_never_replaces_another_photo_with_the_same_name(self):
+        old = self.in_folder("21.12.2026", "DSC1.ARW", dated("2026:12:21 10:00:00"))
+        self.on_card("DSC1.ARW", dated("2026:12:21 12:00:00", filler=5))
+        self.assertEqual(os.path.basename(self.copy()), "DSC1-2.ARW")
+        self.assertEqual(os.path.getsize(old), len(dated("2026:12:21 10:00:00")))
+        self.assertEqual(self.scan()[:2], [[], []])
+
+    def test_a_cancelled_copy_leaves_nothing_behind(self):
+        self.on_card("DSC1.ARW", dated("2026:12:21 12:00:00"))
+        with self.assertRaises(rawglance.Cancelled):
+            self.copy(cancelled=lambda: True)
+        self.assertEqual(os.listdir(os.path.join(self.photos, "21.12.2026")), [])
 
 
 @unittest.skipUnless(Gtk.init_check(), "needs a display")

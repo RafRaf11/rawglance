@@ -22,7 +22,7 @@ case "${1:-}" in
 --uninstall)
     rm -f "$bin/rawglance" "$apps/$id.desktop" "$icons/$id.svg"
     refresh
-    echo "Rawglance is removed. Your theme choice stays in ~/.config/rawglance."
+    echo "Rawglance is removed. Your settings stay in ~/.config/rawglance."
     exit 0 ;;
 --default | "") ;;
 *)
