@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Rawglance
+GenericName=ARW Photo Viewer
+Comment=Look at Sony ARW photos and zoom in
+Exec=rawglance %F
+Icon=io.github.rafraf11.Rawglance
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+Keywords=photo;picture;raw;arw;sony;zoom;
+MimeType=image/x-sony-arw;
+StartupNotify=true
