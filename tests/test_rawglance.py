@@ -6,6 +6,7 @@ The ARW files are made up here, so no real photo is needed.
 import importlib.util
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -109,6 +110,33 @@ class Browsing(Files):
             self.write(name)
         found = rawglance.photos_beside(os.path.join(self.folder, "DSC9.arw"))
         self.assertEqual([os.path.basename(p) for p in found], ["a.ARW", "DSC9.arw", "DSC10.ARW"])
+
+
+class Previews(Files):
+    script = os.path.join(os.path.dirname(source), "thumbnail.py")
+
+    def preview(self, data, size=128):
+        photo, png = self.write("a.ARW", data), os.path.join(self.folder, "a.png")
+        done = subprocess.run([sys.executable, self.script, photo, png, str(size)], stderr=subprocess.DEVNULL)
+        if done.returncode:
+            return None
+        found = GdkPixbuf.Pixbuf.get_file_info(png)
+        return found[1], found[2]
+
+    def test_size_and_rotation(self):
+        jpegs = [jpeg(160, 120), jpeg(1200, 800)]  # the first one stands for the tiny one with bars
+        for orientation, size in {1: (128, 85), 3: (128, 85), 6: (85, 128), 8: (85, 128)}.items():
+            for order in "<>":
+                with self.subTest(orientation, order=order):
+                    self.assertEqual(self.preview(arw(jpegs, orientation, order=order)), size)
+
+    def test_a_cut_off_file_uses_what_is_left(self):
+        self.assertEqual(self.preview(arw([jpeg(160, 120), jpeg(1200, 800)])[:-50]), (128, 96))
+
+    def test_no_preview_for_other_files(self):
+        for data in (b"", b"II*\0", jpeg(20, 20), arw([b"not a jpeg"])):
+            with self.subTest(data[:8]):
+                self.assertIsNone(self.preview(data))
 
 
 def dated(text, zone="+01:00", filler=0, fraction=None):

@@ -11,6 +11,7 @@ bin=$HOME/.local/bin
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 apps=$data/applications
 icons=$data/icons/hicolor/scalable/apps
+previews=$data/thumbnailers
 type=image/x-sony-arw
 
 refresh() {
@@ -20,7 +21,7 @@ refresh() {
 
 case "${1:-}" in
 --uninstall)
-    rm -f "$bin/rawglance" "$apps/$id.desktop" "$icons/$id.svg"
+    rm -f "$bin/rawglance" "$apps/$id.desktop" "$icons/$id.svg" "$previews/$id.thumbnailer"
     refresh
     echo "Rawglance is removed. Your settings stay in ~/.config/rawglance."
     exit 0 ;;
@@ -46,6 +47,24 @@ install -Dm644 "$here/data/$id.svg" "$icons/$id.svg"
 mkdir -p "$apps"
 sed "s|^Exec=rawglance|Exec=\"$bin/rawglance\"|" "$here/data/$id.desktop" >"$apps/$id.desktop"
 refresh
+
+# Previews in the Files app; see thumbnail.py for why the script goes inside.
+if /usr/bin/python3 -I -c 'import PIL' 2>/dev/null; then
+    mkdir -p "$previews"
+    /usr/bin/python3 -I - "$here/thumbnail.py" "$previews/$id.thumbnailer" $type <<'EOF'
+import ast, sys
+from gi.repository import GLib
+source, target, mime = sys.argv[1:]
+code = ast.unparse(ast.parse(open(source, encoding="utf-8").read())).replace("%", "%%")
+entry = GLib.KeyFile()
+entry.set_string("Thumbnailer Entry", "TryExec", "/usr/bin/python3")
+entry.set_string("Thumbnailer Entry", "Exec", f"/usr/bin/python3 -I -c {GLib.shell_quote(code)} %i %o %s")
+entry.set_string("Thumbnailer Entry", "MimeType", mime + ";")
+entry.save_to_file(target)
+EOF
+else
+    echo "No previews in the Files app: they need  sudo apt install python3-pil" >&2
+fi
 
 if [ "${1:-}" = --default ]; then
     xdg-mime default $id.desktop $type

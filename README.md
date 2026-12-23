@@ -26,6 +26,7 @@
 - **Zooms at the mouse pointer** up to 1600 %; at 100 %, one photo pixel is one screen pixel.
 - **Browses the folder** with the arrow keys, in name order.
 - **Turns portrait photos** upright.
+- **Previews in the Files app** instead of the generic picture icon.
 - **Follows the system's light or dark setting**, or stays on the one you pick in the menu.
 - **Imports new photos from an SD card** into one folder per day.
 - **Never changes a photo**, and never writes to the card.
@@ -60,10 +61,11 @@ choose. Photos you already have are skipped, wherever they are in that folder.
 Needs GTK 4, libadwaita 1.8 or newer, and Python's GObject bindings. Developed and tested on
 Ubuntu 26.10.
 
-    sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
+    sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 python3-pil
     ./install.sh
 
-It installs for your user only. The app that opens ARW files on double-click stays the same; to
+Then restart the Files app once with `nautilus -q`, so it shows the previews (`python3-pil` is only
+needed for these). It installs for your user only. The app that opens ARW files on double-click stays the same; to
 make it Rawglance, run `./install.sh --default`. `./install.sh --uninstall` removes it.
 
 ## Controls
