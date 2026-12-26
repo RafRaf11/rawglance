@@ -60,7 +60,11 @@ choose. Photos you already have are skipped, wherever they are in that folder.
 ## Backing up to an external drive
 
 Choose **Back Up Photos…** in the menu (`Ctrl+B`) and pick a drive once. From then on, a notification
-offers the backup whenever you plug that drive in and something on it is missing.
+offers the backup whenever you plug that drive in.
+
+Ubuntu does not mount ext4 drives by itself. Rawglance leaves it at that and mounts the drive when you
+click the notification. If the desktop does mount the drive, you only get a notification when something
+is missing from the backup.
 
 - **What:** your photo folder, every folder that matches `LightCraft Export*` in your Pictures
   folder, and `LightCraft Library` with your edits. For other places, set them in
@@ -79,7 +83,7 @@ offers the backup whenever you plug that drive in and something on it is missing
   preview cache (`thumbs`) is left out, because LightCraft can rebuild it.
 
 Nothing runs in the background to wait for the drive: systemd starts Rawglance's check when the drive
-is mounted (`rawglance-backup.service`).
+is plugged in (`rawglance-backup.service`).
 
 ## Install
 

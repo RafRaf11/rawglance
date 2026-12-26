@@ -401,6 +401,30 @@ class BackingUp(Files):
         self.assertNotIn("Library/catalog.snap", self.on_drive())
         self.assertFalse([name for name in self.on_drive() if name.endswith(".part")])
 
+    def offer(self, drive, plugged_in=True):
+        """The text of the notification for a drive, or None."""
+        settings = {("backup", "drive"): "1234-ABCD", ("backup", "name"): "Stick"}
+        with mock.patch.object(rawglance.Settings, "get", lambda *key: settings.get(key)), \
+                mock.patch.object(rawglance, "backup_folders", lambda: [self.originals]), \
+                mock.patch.object(rawglance, "mounted_drive", lambda _: drive), \
+                mock.patch.object(rawglance.os.path, "exists", lambda _: plugged_in), \
+                mock.patch.object(time, "sleep"), mock.patch.object(rawglance.Gio, "bus_get_sync") as bus:
+            rawglance.offer_backup()
+        if bus.called:
+            _app, _id, shown = bus().call_sync.call_args[0][4].unpack()
+            self.assertEqual((shown["title"], shown["default-action"]), ("“Stick” Is Plugged In", "app.backup"))
+            return shown["body"]
+
+    def test_offers_only_what_is_missing(self):
+        self.original("DSC1.ARW", b"one")
+        self.assertRegex(self.offer(self.drive), "^1 file to back up")
+        self.back_up()
+        self.assertIsNone(self.offer(self.drive))
+
+    def test_offers_a_drive_that_is_not_mounted(self):
+        self.assertEqual(self.offer(None), "Do you want to back up your photos?")
+        self.assertIsNone(self.offer(None, plugged_in=False))
+
     def test_no_drive(self):
         for uuid in (None, "", "0000-0000"):
             self.assertIsNone(rawglance.mounted_drive(uuid))

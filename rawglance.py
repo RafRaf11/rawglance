@@ -523,13 +523,14 @@ def back_up(file, drive, started, progress=nothing, cancelled=nothing):
     return file.target
 
 
-def watch_drive(path):
-    """Let systemd run `rawglance --offer-backup` whenever the drive is mounted.
+def watch_drive(uuid):
+    """Let systemd run `rawglance --offer-backup` whenever the drive is plugged in.
 
-    That way nothing has to run in the background to wait for it.
+    That way nothing has to run in the background to wait for it. It waits for
+    the device, not for the mount: many systems never mount ext4 by themselves.
     """
-    mount = subprocess.run(["systemd-escape", "--path", "--suffix=mount", path],
-                           check=True, capture_output=True, text=True).stdout.strip()
+    device = subprocess.run(["systemd-escape", "--path", "--suffix=device", f"/dev/disk/by-uuid/{uuid}"],
+                            check=True, capture_output=True, text=True).stdout.strip()
     folder = os.path.join(GLib.get_user_config_dir(), "systemd", "user")
     unit = os.path.join(folder, SERVICE)
     program = shutil.which("rawglance") or os.path.abspath(__file__)
@@ -544,34 +545,48 @@ def watch_drive(path):
         f.write(f"""# Written by Rawglance when a backup drive is chosen
 [Unit]
 Description=Offer a photo backup when the backup drive is plugged in
-After={mount}
+After={device} graphical-session.target
 
 [Service]
 Type=oneshot
 ExecStart="{program}" --offer-backup
 
 [Install]
-WantedBy={mount}
+WantedBy={device}
 """)
     systemctl("daemon-reload")
     systemctl("enable", SERVICE)
 
 
 def offer_backup():
-    """Show a notification if the drive that was just plugged in lacks photos."""
-    drive = mounted_drive(Settings.get("backup", "drive"))
-    if not drive:
+    """Show a notification for the drive that was just plugged in.
+
+    Not if everything is on it already, but that only shows when the desktop
+    mounts the drive. If it does not, that has to wait for the click.
+    """
+    uuid = Settings.get("backup", "drive")
+    if not uuid:
         return
-    files = [file for source in scan_backup(backup_folders(), drive) for file in source.files]
-    if not files:
-        return
-    text = f"{count(len(files), 'file')} to back up, {GLib.format_size(sum(f.size for f in files))}"
+    for _ in range(15):
+        drive = mounted_drive(uuid)
+        if drive:
+            break
+        time.sleep(0.2)
+    if drive:
+        files = [file for source in scan_backup(backup_folders(), drive) for file in source.files]
+        if not files:
+            return
+        text = f"{count(len(files), 'file')} to back up, {GLib.format_size(sum(f.size for f in files))}"
+    elif os.path.exists(os.path.join("/dev/disk/by-uuid", uuid)):
+        text = "Do you want to back up your photos?"
+    else:
+        return  # unplugged again
     button = {"label": GLib.Variant("s", "Back Up…"), "action": GLib.Variant("s", "app.backup")}
     # Sent by hand rather than by the app, so that no window toolkit has to start.
     Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
         "org.gtk.Notifications", "/org/gtk/Notifications", "org.gtk.Notifications", "AddNotification",
         GLib.Variant("(ssa{sv})", (APP_ID, "backup", {
-            "title": GLib.Variant("s", f"“{os.path.basename(drive)}” Is Plugged In"),
+            "title": GLib.Variant("s", f"“{Settings.get('backup', 'name')}” Is Plugged In"),
             "body": GLib.Variant("s", text),
             "priority": GLib.Variant("s", "high"),
             "default-action": GLib.Variant("s", "app.backup"),
@@ -1461,11 +1476,14 @@ class BackupDialog(CopyDialog):
 
     def __init__(self, window):
         self.drive = None
-        self.choosing_drive = False
+        self.choosing_drive = self.mounting = self.ejecting = False
+        self.may_mount = True  # only once: a drive that someone ejects has to stay ejected
         super().__init__(window, "Back Up Photos")
+        self.handlers += [self.monitor.connect("volume-added", self._on_plugged_in),
+                          self.monitor.connect("volume-removed", lambda *_: self.look())]
 
     def look(self):
-        if self.copying:
+        if self.copying or self.mounting or self.ejecting:
             return
         self.scan_number += 1  # forget a scan that is still running
         self.choices = []
@@ -1476,9 +1494,39 @@ class BackupDialog(CopyDialog):
         elif self.drive:
             drive = self.drive
             self._scan(lambda: scan_backup(backup_folders(), drive))
+        elif volume := next((v for v in self.monitor.get_volumes() if v.get_uuid() == uuid), None):
+            if self.may_mount:
+                self._mount(volume)
+            else:
+                self._say(f"“{volume.get_name()}” Isn’t Mounted", "You can unplug it, or mount it for a backup.",
+                          button=("Mount Drive", lambda *_: self._mount(volume)))
         else:
             self._say(f"“{Settings.get('backup', 'name')}” Isn’t Plugged In", "It appears here by itself.",
                       button=("Use Another Drive…", self._on_change_drive))
+
+    def _on_plugged_in(self, _monitor, volume):
+        if volume.get_uuid() == Settings.get("backup", "drive"):
+            self.may_mount = True
+        self.look()
+
+    def _mount(self, volume):
+        self.may_mount, self.mounting = False, True
+        self._show("busy")
+
+        def done(_source, result):
+            self.mounting = False
+            if self.is_closed:
+                return
+            try:
+                volume.mount_finish(result)
+            except GLib.Error as e:
+                if not e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.ALREADY_MOUNTED):
+                    self._say(f"Can’t Mount “{volume.get_name()}”", e.message, "dialog-warning-symbolic",
+                              ("Try Again", lambda *_: self._mount(volume)))
+                    return
+            self.look()
+
+        volume.mount(Gio.MountMountFlags.NONE, Gtk.MountOperation(parent=self.window), None, done)
 
     # which drive
 
@@ -1490,6 +1538,13 @@ class BackupDialog(CopyDialog):
         group = Adw.PreferencesGroup(title="Where Should the Backup Go?",
                                      description="Rawglance offers a backup each time you plug this drive in")
         cards, found = mounted_cards(), 0
+
+        def add(name, detail, on_click, *args):
+            row = Adw.ActionRow(title=GLib.markup_escape_text(name), subtitle=detail, activatable=True)
+            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+            row.connect("activated", on_click, *args)
+            group.add(row)
+
         for mount in self.monitor.get_mounts():
             path = mount.get_root().get_path()
             if not path or mount.is_shadowed() or path in cards or not os.access(path, os.W_OK):
@@ -1498,11 +1553,11 @@ class BackupDialog(CopyDialog):
             if uuid:
                 found += 1
                 free = GLib.format_size(shutil.disk_usage(path).free)
-                row = Adw.ActionRow(title=GLib.markup_escape_text(mount.get_name()), subtitle=f"{free} free",
-                                    activatable=True)
-                row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
-                row.connect("activated", self._on_drive_chosen, uuid, path)
-                group.add(row)
+                add(mount.get_name(), f"{free} free", self._on_drive_chosen, uuid, path)
+        for volume in self.monitor.get_volumes():
+            if volume.can_mount() and not volume.get_mount():
+                found += 1
+                add(volume.get_name(), "Not mounted yet", lambda _row, v: self._mount(v), volume)
         if found:
             self._show_choices(group)
         else:
@@ -1559,6 +1614,7 @@ class BackupDialog(CopyDialog):
         if not mount:
             return
         button.set_sensitive(False)
+        self.ejecting = True
         name, disk = mount.get_name(), mount.get_drive()
         # The same choice that the Files app makes; stopping also cuts the power.
         if mount.can_eject():
@@ -1572,8 +1628,9 @@ class BackupDialog(CopyDialog):
             try:
                 finish(result)
             except GLib.Error as e:
-                button.set_sensitive(True)
+                self.ejecting = False
                 self.window.toast(f"“{name}” can’t be ejected: {e.message}")
+                self.look()
                 return
             self.close()
             self.window.toast(f"You can unplug “{name}” now")
@@ -1586,7 +1643,7 @@ def use_drive(uuid, path):
     Settings.set("backup", "drive", uuid)
     Settings.set("backup", "name", os.path.basename(path))
     try:
-        watch_drive(path)
+        watch_drive(uuid)
     except (OSError, subprocess.CalledProcessError) as e:
         print(f"rawglance: no offer when plugged in: {e}", file=sys.stderr)
 
