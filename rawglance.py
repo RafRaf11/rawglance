@@ -20,7 +20,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import Counter, namedtuple
+from collections import Counter, deque, namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -367,6 +367,38 @@ def copy_photo(photo, folder, progress=nothing, cancelled=nothing):
 
 def count(n, word="photo"):
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+class TimeLeft:
+    """Tells how long a copy still takes, judging by the last half minute."""
+
+    WINDOW = 30  # seconds; long enough to even out big files and checking them
+
+    def __init__(self, total, now):
+        self.total = total
+        self.seen = deque([(now, 0)])  # (time, bytes done by then)
+
+    def seconds(self, done, now):
+        """None while it is too early to tell."""
+        self.seen.append((now, done))
+        while now - self.seen[1][0] >= self.WINDOW:
+            self.seen.popleft()
+        start, before = self.seen[0]
+        if now - start < 3 or done <= before:
+            return None
+        return max(self.total - done, 0) * (now - start) / (done - before)
+
+    @staticmethod
+    def text(seconds):
+        if seconds is None:
+            return "Estimating the time left…"
+        minutes = math.ceil(seconds / 60)
+        if minutes <= 1:
+            return "Less than a minute left"
+        if minutes < 60:
+            return f"About {minutes} minutes left"
+        hours, minutes = divmod(5 * round(minutes / 5), 60)
+        return f"About {hours} h {minutes} min left" if minutes else f"About {hours} h left"
 
 
 # ---------------------------------------------------------------- backup
@@ -1204,8 +1236,12 @@ class CopyDialog(Adw.Dialog):
 
         self.progress = Gtk.ProgressBar(show_text=True)
         self.progress_page = Adw.StatusPage(title="Copying…")
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
+        self.time_left = Gtk.Label()
+        self.time_left.add_css_class("dimmed")
+        self.time_left.add_css_class("numeric")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         box.append(self.progress)
+        box.append(self.time_left)
         box.append(self._pill("Cancel", lambda *_: setattr(self, "cancelled", True)))
         self.progress_page.set_child(box)
         self.stack.add_named(self.progress_page, "copying")
@@ -1319,17 +1355,19 @@ class CopyDialog(Adw.Dialog):
                                      | Gtk.ApplicationInhibitFlags.LOGOUT, "Copying photos")
         self.progress.set_fraction(0)
         self.progress.set_text("")
+        self.time_left.set_text(TimeLeft.text(None))
         self.progress_page.set_description(GLib.markup_escape_text(
             f"{count(len(files), self.unit)} to {tilde(folder)}"))
         self._show("copying")
         state = {"bytes": 0, "drawn": 0.0}
+        estimate = TimeLeft(total, time.monotonic())
 
         def advance(size):
             state["bytes"] += size
             now = time.monotonic()
             if now - state["drawn"] > 0.1:
                 state["drawn"] = now
-                GLib.idle_add(self._on_progress, state["bytes"], total)
+                GLib.idle_add(self._on_progress, state["bytes"], total, estimate.seconds(state["bytes"], now))
 
         def work():
             copied, failed = [], []
@@ -1352,10 +1390,11 @@ class CopyDialog(Adw.Dialog):
 
         in_background(work, self._on_copied, len(files))
 
-    def _on_progress(self, done, total):
+    def _on_progress(self, done, total, seconds):
         if self.copying:
             self.progress.set_fraction(min(done / total, 1.0) if total else 1.0)
             self.progress.set_text(f"{GLib.format_size(done)} of {GLib.format_size(total)}")
+            self.time_left.set_text(TimeLeft.text(seconds))
         return GLib.SOURCE_REMOVE
 
     def _on_copied(self, result, wanted):

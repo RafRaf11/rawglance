@@ -77,6 +77,7 @@ is missing from the backup.
 - **Where:** the folder `Photo Backup` on the drive, with the same folder names. To restore, copy
   them back.
 - **Only new and changed files are copied**, and each copy is read back from the drive and compared.
+  The window shows about how long the rest takes.
 - **Nothing is deleted.** Photos you delete on the computer stay in the backup, and when a file has
   changed, its older version moves to `Photo Backup/Replaced`.
 - **LightCraft can stay open.** If it saves during the copy, Rawglance copies the catalog again. Its

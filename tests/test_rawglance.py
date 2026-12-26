@@ -258,6 +258,34 @@ class Importing(Files):
         self.assertEqual(os.listdir(os.path.join(self.photos, "21.12.2026")), [])
 
 
+class Estimating(unittest.TestCase):
+    def test_steady_copy(self):
+        left = rawglance.TimeLeft(1000, 100)
+        self.assertIsNone(left.seconds(10, 101))  # too early to tell
+        self.assertEqual(left.seconds(100, 110), 90)
+        self.assertEqual(left.seconds(1000, 200), 0)
+
+    def test_only_the_last_half_minute_counts(self):
+        left = rawglance.TimeLeft(10_000, 0)
+        for second in range(1, 101):  # fast at first
+            left.seconds(50 * second, second)
+        for second in range(1, 41):  # then slow
+            seconds = left.seconds(5000 + 10 * second, 100 + second)
+        self.assertAlmostEqual(seconds, 460, delta=1)
+        self.assertLess(len(left.seen), 35)
+
+    def test_a_copy_that_stalls_or_repeats_gives_no_nonsense(self):
+        left = rawglance.TimeLeft(100, 0)
+        self.assertIsNone(left.seconds(0, 50))
+        self.assertEqual(left.seconds(120, 60), 0)  # a catalog that was copied twice
+
+    def test_wording(self):
+        for seconds, text in ((None, "Estimating the time left…"), (20, "Less than a minute left"),
+                              (61, "About 2 minutes left"), (59 * 60, "About 59 minutes left"),
+                              (60 * 60, "About 1 h left"), (81 * 60, "About 1 h 20 min left")):
+            self.assertEqual(rawglance.TimeLeft.text(seconds), text)
+
+
 class BackingUp(Files):
     def setUp(self):
         super().setUp()
