@@ -322,10 +322,12 @@ def copy_data(source, part, size, progress=nothing, cancelled=nothing, check=Fal
                 if check:
                     written.update(chunk)
                 progress(len(chunk))
+                if copy.tell() > size:
+                    break  # it grows while it is read, which might never end
             copy.flush()
             os.fsync(copy.fileno())
             if copy.tell() != size:
-                raise OSError(errno.EIO, "The copy is incomplete")
+                raise OSError(errno.EIO, "The file changed while it was copied")
         if check:
             with open(part, "rb") as copy:
                 # Forget the copy in memory, so that the drive has to answer.
@@ -373,7 +375,12 @@ BACKUP = "Photo Backup"  # the folder on the drive
 REPLACED = "Replaced"  # inside it: older versions of files that changed
 SERVICE = "rawglance-backup.service"
 
-BackupFile = namedtuple("BackupFile", "path size target")
+# A LightCraft library: the edits are in a snapshot plus a log of later changes,
+# which only make sense together. The previews are a cache that it can rebuild.
+CATALOG = ("catalog.snap", "catalog.log")
+NOT_IN_BACKUP = {"thumbs", "catalog.lock", "catalog.lock.owner"}
+
+BackupFile = namedtuple("BackupFile", "path size target partners", defaults=((),))
 Source = namedtuple("Source", "path files total")
 
 
@@ -385,15 +392,23 @@ def originals_folder():
     return Settings.get("import", "folder") or os.path.join(pictures_folder(), "Rawglance")
 
 
+def is_library(folder):
+    return os.path.isfile(os.path.join(folder, CATALOG[0]))
+
+
 def backup_folders():
-    """The originals and every folder with exported photos.
+    """The originals, every folder with exported photos and LightCraft's library.
 
     LightCraft makes a new export folder each day, so the exports are a pattern.
     """
     pattern = Settings.get("backup", "exports")
     pattern = pattern or os.path.join(glob.escape(pictures_folder()), "LightCraft Export*")
     found = [originals_folder(), *sorted(glob.glob(os.path.expanduser(pattern)), key=natural_key)]
-    return [path for path in dict.fromkeys(found) if os.path.isdir(path)]
+    library = Settings.get("backup", "library") or os.path.join(pictures_folder(), "LightCraft Library")
+    found = [path for path in found if os.path.isdir(path)]
+    if is_library(os.path.expanduser(library)):
+        found.append(os.path.expanduser(library))
+    return list(dict.fromkeys(found))
 
 
 def drive_id(path):
@@ -419,6 +434,16 @@ def mounted_drive(uuid):
     return None
 
 
+def is_same(path, target):
+    here = os.stat(path)
+    try:
+        there = os.stat(target)
+    except FileNotFoundError:
+        return False
+    # FAT drives store times in steps of two seconds.
+    return there.st_size == here.st_size and abs(there.st_mtime - here.st_mtime) <= 2
+
+
 def scan_backup(folders, drive):
     """List what is missing on the drive or has changed since the last backup."""
 
@@ -429,39 +454,72 @@ def scan_backup(folders, drive):
     for folder in folders:
         files, total = [], 0
         for where, dirs, names in os.walk(folder, onerror=fail):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
-            inside = os.path.relpath(where, os.path.dirname(folder))
+            skip, partners = set(), {}
+            if where == folder and is_library(folder):
+                skip = NOT_IN_BACKUP | set(CATALOG[1:])
+                partners = {CATALOG[0]: tuple(name for name in CATALOG[1:] if name in names)}
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in skip]
+            inside = os.path.join(drive, BACKUP, os.path.relpath(where, os.path.dirname(folder)))
             for name in names:
                 path = os.path.join(where, name)
-                if name.startswith(".") or os.path.islink(path) or not os.path.isfile(path):
+                if name.startswith(".") or name in skip or os.path.islink(path) or not os.path.isfile(path):
                     continue
                 total += 1
-                here, target = os.stat(path), os.path.normpath(os.path.join(drive, BACKUP, inside, name))
-                try:
-                    there = os.stat(target)
-                    # FAT drives store times in steps of two seconds.
-                    if there.st_size == here.st_size and abs(there.st_mtime - here.st_mtime) <= 2:
-                        continue
-                except FileNotFoundError:
-                    pass
-                files.append(BackupFile(path, here.st_size, target))
+                together = (name, *partners.get(name, ()))
+                if not all(is_same(os.path.join(where, n), os.path.join(inside, n)) for n in together):
+                    size = sum(os.stat(os.path.join(where, n)).st_size for n in together)
+                    files.append(BackupFile(path, size, os.path.join(inside, name), partners.get(name, ())))
         files.sort(key=lambda f: (os.path.dirname(f.path), natural_key(f.path)))
         sources.append(Source(folder, files, total))
     return sources
 
 
 def back_up(file, drive, started, progress=nothing, cancelled=nothing):
-    """Copy one file and check the copy. An older version moves to `Replaced`."""
-    os.makedirs(os.path.dirname(file.target), exist_ok=True)
-    folder, name = os.path.split(file.target)
-    part = os.path.join(folder, f".{name}.part")
-    copy_data(file.path, part, file.size, progress, cancelled, check=True)
-    if os.path.lexists(file.target):
-        top = os.path.join(drive, BACKUP)
-        old = os.path.join(top, REPLACED, started.strftime("%Y-%m-%d %H.%M.%S"), os.path.relpath(file.target, top))
-        os.makedirs(os.path.dirname(old), exist_ok=True)
-        os.rename(file.target, old)
-    os.rename(part, file.target)
+    """Copy one file, with its partners, and check the copy.
+
+    An older version moves to `Replaced`. A program may be writing to the file:
+    the copy only counts if nothing changed while it was made.
+    """
+    source, folder = os.path.dirname(file.path), os.path.dirname(file.target)
+    names = [os.path.basename(file.path), *file.partners]
+    parts = {name: os.path.join(folder, f".{name}.part") for name in names}
+
+    def state():
+        found = [os.stat(os.path.join(source, name)) for name in names]
+        return [(info.st_ino, info.st_size, info.st_mtime_ns) for info in found]
+
+    os.makedirs(folder, exist_ok=True)
+    try:
+        for attempt in range(5):
+            before = state()
+            for name, (_inode, size, _time) in zip(names, before):
+                try:
+                    copy_data(os.path.join(source, name), parts[name], size, progress, cancelled, check=True)
+                except OSError:
+                    if state() == before:
+                        raise  # a real problem, not just a file that grew
+                    break
+            if state() == before:
+                break
+            time.sleep(attempt / 2)
+        else:
+            raise OSError(errno.EBUSY, "Another program keeps changing it. Close that program and try again")
+        for name in names:
+            target = os.path.join(folder, name)
+            if os.path.lexists(target):
+                top = os.path.join(drive, BACKUP)
+                moment = started.strftime("%Y-%m-%d %H.%M.%S")
+                old = os.path.join(top, REPLACED, moment, os.path.relpath(target, top))
+                os.makedirs(os.path.dirname(old), exist_ok=True)
+                os.rename(target, old)
+        for name in names:
+            os.rename(parts[name], os.path.join(folder, name))
+    finally:
+        for part in parts.values():
+            try:
+                os.remove(part)
+            except OSError:
+                pass  # renamed, as it should be, or the drive is gone
     return file.target
 
 
@@ -507,7 +565,7 @@ def offer_backup():
     files = [file for source in scan_backup(backup_folders(), drive) for file in source.files]
     if not files:
         return
-    text = f"{count(len(files), 'photo')} to back up, {GLib.format_size(sum(f.size for f in files))}"
+    text = f"{count(len(files), 'file')} to back up, {GLib.format_size(sum(f.size for f in files))}"
     button = {"label": GLib.Variant("s", "Back Up…"), "action": GLib.Variant("s", "app.backup")}
     # Sent by hand rather than by the app, so that no window toolkit has to start.
     Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
@@ -1471,7 +1529,8 @@ class BackupDialog(CopyDialog):
         group = Adw.PreferencesGroup(title="New or Changed", description="Nothing is ever deleted from the backup")
         for source in sources:
             if source.files:
-                group.add(self._choice_row(os.path.basename(source.path), "", source.files))
+                detail = " · your edits" if is_library(source.path) else ""
+                group.add(self._choice_row(os.path.basename(source.path), detail, source.files))
         self._show_choices(self._target_group(f"Back up to “{name}”", f"{free} free, folder “{BACKUP}”",
                                               self._on_change_drive), group)
 

@@ -347,10 +347,59 @@ class BackingUp(Files):
     def test_export_folders_are_found_by_pattern(self):
         for name in ("Export 2", "Export 10", "Other"):
             os.makedirs(os.path.join(self.folder, name))
-        values = {("import", "folder"): self.originals, ("backup", "exports"): os.path.join(self.folder, "Export*")}
+        values = {("import", "folder"): self.originals, ("backup", "exports"): os.path.join(self.folder, "Export*"),
+                  ("backup", "library"): self.library(b"snap", b"log")}
         with mock.patch.object(rawglance.Settings, "get", lambda *key: values.get(key)):
             self.assertEqual([os.path.basename(p) for p in rawglance.backup_folders()],
-                             ["originals", "Export 2", "Export 10"])
+                             ["originals", "Export 2", "Export 10", "Library"])
+
+    def library(self, snap, log, when=1.7e9):
+        folder = os.path.join(self.folder, "Library")
+        os.makedirs(os.path.join(folder, "thumbs", "00"), exist_ok=True)
+        for name, data in {"catalog.snap": snap, "catalog.log": log, "catalog.lock": b"", "prefs.json": b"{}",
+                           "thumbs/00/a.lcthumb": b"cache"}.items():
+            os.utime(self.write(os.path.join("Library", name), data), (when, when))
+        return folder
+
+    def back_up_library(self, folder, **options):
+        (source,) = rawglance.scan_backup([folder], self.drive)
+        for file in source.files:
+            rawglance.back_up(file, self.drive, datetime(2026, 12, 26, 11, 30), **options)
+        return [os.path.basename(f.path) for f in source.files]
+
+    def test_a_library_is_copied_without_its_cache(self):
+        self.back_up_library(self.library(b"snap", b"log"))
+        self.assertEqual(self.on_drive(), {
+            "Library/catalog.snap": b"snap", "Library/catalog.log": b"log", "Library/prefs.json": b"{}"})
+
+    def test_snapshot_and_log_are_always_from_the_same_moment(self):
+        folder = self.library(b"snap", b"log 1")
+        self.back_up_library(folder)
+        self.assertEqual(self.back_up_library(folder), [])
+        os.utime(self.write("Library/catalog.log", b"log 2"), (1.8e9, 1.8e9))
+        self.assertEqual(self.back_up_library(folder), ["catalog.snap"])
+        found = self.on_drive()
+        old = "Replaced/2026-12-26 11.30.00/Library/"
+        self.assertEqual((found["Library/catalog.snap"], found["Library/catalog.log"]), (b"snap", b"log 2"))
+        self.assertEqual((found[old + "catalog.snap"], found[old + "catalog.log"]), (b"snap", b"log 1"))
+
+    def test_a_catalog_that_changes_during_the_copy_is_copied_again(self):
+        folder, changes = self.library(b"snap 1", b"log 1"), [b"longer log 2", b"3"]
+
+        def edit(_size):
+            if changes:
+                self.write("Library/catalog.log", changes.pop(0))
+
+        self.back_up_library(folder, progress=edit)
+        self.assertEqual(self.on_drive()["Library/catalog.log"], b"3")
+
+    def test_a_catalog_that_never_rests_is_an_error(self):
+        folder = self.library(b"snap 1", b"log 1")
+        numbers = iter(range(1000))
+        with mock.patch.object(time, "sleep"), self.assertRaisesRegex(OSError, "keeps changing"):
+            self.back_up_library(folder, progress=lambda _: self.write("Library/catalog.log", b"x" * next(numbers)))
+        self.assertNotIn("Library/catalog.snap", self.on_drive())
+        self.assertFalse([name for name in self.on_drive() if name.endswith(".part")])
 
     def test_no_drive(self):
         for uuid in (None, "", "0000-0000"):

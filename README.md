@@ -29,7 +29,7 @@
 - **Previews in the Files app** instead of the generic picture icon.
 - **Follows the system's light or dark setting**, or stays on the one you pick in the menu.
 - **Imports new photos from an SD card** into one folder per day.
-- **Backs up originals and exports** to an external drive, and offers it when you plug the drive in.
+- **Backs up originals, exports and LightCraft edits** to an external drive, and offers it when you plug the drive in.
 - **Never changes a photo**, never writes to the card, and never deletes from the backup.
 
 ## How it works
@@ -62,18 +62,21 @@ choose. Photos you already have are skipped, wherever they are in that folder.
 Choose **Back Up Photos…** in the menu (`Ctrl+B`) and pick a drive once. From then on, a notification
 offers the backup whenever you plug that drive in and something on it is missing.
 
-- **What:** your photo folder and every folder that matches `LightCraft Export*` in your Pictures
-  folder. For other export folders, set a pattern in `~/.config/rawglance/settings.ini`:
+- **What:** your photo folder, every folder that matches `LightCraft Export*` in your Pictures
+  folder, and `LightCraft Library` with your edits. For other places, set them in
+  `~/.config/rawglance/settings.ini`:
 
       [backup]
       exports=~/Pictures/My Exports*
+      library=~/Pictures/My Library
 
 - **Where:** the folder `Photo Backup` on the drive, with the same folder names. To restore, copy
   them back.
 - **Only new and changed files are copied**, and each copy is read back from the drive and compared.
 - **Nothing is deleted.** Photos you delete on the computer stay in the backup, and when a file has
   changed, its older version moves to `Photo Backup/Replaced`.
-- LightCraft's own library, with your edits, is not included.
+- **LightCraft can stay open.** If it saves during the copy, Rawglance copies the catalog again. Its
+  preview cache (`thumbs`) is left out, because LightCraft can rebuild it.
 
 Nothing runs in the background to wait for the drive: systemd starts Rawglance's check when the drive
 is mounted (`rawglance-backup.service`).
