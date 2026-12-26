@@ -4,14 +4,19 @@
 An ARW file carries a JPEG that the camera developed itself, on current bodies
 at full resolution. Rawglance shows that JPEG, so a photo opens in a moment and
 looks the way it did on the camera. It can also copy new photos from an SD card
-into one folder per day. It never changes a photo and never writes to the card.
+into one folder per day, and back everything up to an external drive. It never
+changes a photo, never writes to the card and never deletes from the backup.
 """
 
 import errno
+import glob
+import hashlib
 import math
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -293,7 +298,53 @@ class Cancelled(Exception):
     pass
 
 
-def copy_photo(photo, folder, progress=lambda _bytes: None, cancelled=lambda: False):
+def nothing(*_):
+    return False
+
+
+def copy_data(source, part, size, progress=nothing, cancelled=nothing, check=False):
+    """Copy a file to the temporary name `part`; on any problem, leave nothing.
+
+    With `check`, read the copy back from the drive and compare it.
+    """
+
+    def chunks(f):
+        while chunk := f.read(4 << 20):
+            if cancelled():
+                raise Cancelled
+            yield chunk
+
+    try:
+        written, stored = hashlib.sha256(), hashlib.sha256()
+        with open(source, "rb") as original, open(part, "wb") as copy:
+            for chunk in chunks(original):
+                copy.write(chunk)
+                if check:
+                    written.update(chunk)
+                progress(len(chunk))
+            copy.flush()
+            os.fsync(copy.fileno())
+            if copy.tell() != size:
+                raise OSError(errno.EIO, "The copy is incomplete")
+        if check:
+            with open(part, "rb") as copy:
+                # Forget the copy in memory, so that the drive has to answer.
+                os.posix_fadvise(copy.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                for chunk in chunks(copy):
+                    stored.update(chunk)
+            if written.digest() != stored.digest():
+                raise OSError(errno.EIO, "The copy on the drive differs from the original")
+        info = os.stat(source)
+        os.utime(part, ns=(info.st_atime_ns, info.st_mtime_ns))
+    except BaseException:
+        try:
+            os.remove(part)
+        except OSError:
+            pass  # never created, or the drive is gone
+        raise
+
+
+def copy_photo(photo, folder, progress=nothing, cancelled=nothing):
     """Copy one photo into its day folder and return the new path.
 
     The photo appears under its name only once it is complete, and never
@@ -303,33 +354,171 @@ def copy_photo(photo, folder, progress=lambda _bytes: None, cancelled=lambda: Fa
     os.makedirs(day, exist_ok=True)
     name = os.path.basename(photo.path)
     part = os.path.join(day, f".{name}.part")
-    try:
-        with open(photo.path, "rb") as source, open(part, "wb") as target:
-            while chunk := source.read(4 << 20):
-                if cancelled():
-                    raise Cancelled
-                target.write(chunk)
-                progress(len(chunk))
-            target.flush()
-            os.fsync(target.fileno())
-            if target.tell() != photo.size:
-                raise OSError(errno.EIO, "The copy is incomplete")
-        info = os.stat(photo.path)
-        os.utime(part, ns=(info.st_atime_ns, info.st_mtime_ns))
-        final, number = os.path.join(day, name), 2
-        while os.path.lexists(final):
-            stem, ext = os.path.splitext(name)
-            final, number = os.path.join(day, f"{stem}-{number}{ext}"), number + 1
-        os.rename(part, final)
-        return final
-    except BaseException:
-        if os.path.exists(part):
-            os.remove(part)
-        raise
+    copy_data(photo.path, part, photo.size, progress, cancelled)
+    final, number = os.path.join(day, name), 2
+    while os.path.lexists(final):
+        stem, ext = os.path.splitext(name)
+        final, number = os.path.join(day, f"{stem}-{number}{ext}"), number + 1
+    os.rename(part, final)
+    return final
 
 
 def count(n, word="photo"):
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+# ---------------------------------------------------------------- backup
+
+BACKUP = "Photo Backup"  # the folder on the drive
+REPLACED = "Replaced"  # inside it: older versions of files that changed
+SERVICE = "rawglance-backup.service"
+
+BackupFile = namedtuple("BackupFile", "path size target")
+Source = namedtuple("Source", "path files total")
+
+
+def pictures_folder():
+    return GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) or GLib.get_home_dir()
+
+
+def originals_folder():
+    return Settings.get("import", "folder") or os.path.join(pictures_folder(), "Rawglance")
+
+
+def backup_folders():
+    """The originals and every folder with exported photos.
+
+    LightCraft makes a new export folder each day, so the exports are a pattern.
+    """
+    pattern = Settings.get("backup", "exports")
+    pattern = pattern or os.path.join(glob.escape(pictures_folder()), "LightCraft Export*")
+    found = [originals_folder(), *sorted(glob.glob(os.path.expanduser(pattern)), key=natural_key)]
+    return [path for path in dict.fromkeys(found) if os.path.isdir(path)]
+
+
+def drive_id(path):
+    """The UUID of the file system mounted at `path`; it survives a new name."""
+    device = os.stat(path).st_dev
+    for entry in os.scandir("/dev/disk/by-uuid"):
+        if entry.stat().st_rdev == device:
+            return entry.name
+    return None
+
+
+def mounted_drive(uuid):
+    """Where the drive with this UUID is mounted, or None."""
+    try:
+        device = os.stat(os.path.join("/dev/disk/by-uuid", uuid or "-")).st_rdev
+    except OSError:
+        return None
+    with open("/proc/self/mountinfo", encoding="utf-8") as f:
+        for line in f:
+            _, _, number, root, path, *_ = line.split(" ")
+            if number == f"{os.major(device)}:{os.minor(device)}" and root == "/":
+                return re.sub(r"\\(\d{3})", lambda m: chr(int(m[1], 8)), path)
+    return None
+
+
+def scan_backup(folders, drive):
+    """List what is missing on the drive or has changed since the last backup."""
+
+    def fail(error):
+        raise error  # a folder that can't be read must not look backed up
+
+    sources = []
+    for folder in folders:
+        files, total = [], 0
+        for where, dirs, names in os.walk(folder, onerror=fail):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            inside = os.path.relpath(where, os.path.dirname(folder))
+            for name in names:
+                path = os.path.join(where, name)
+                if name.startswith(".") or os.path.islink(path) or not os.path.isfile(path):
+                    continue
+                total += 1
+                here, target = os.stat(path), os.path.normpath(os.path.join(drive, BACKUP, inside, name))
+                try:
+                    there = os.stat(target)
+                    # FAT drives store times in steps of two seconds.
+                    if there.st_size == here.st_size and abs(there.st_mtime - here.st_mtime) <= 2:
+                        continue
+                except FileNotFoundError:
+                    pass
+                files.append(BackupFile(path, here.st_size, target))
+        files.sort(key=lambda f: (os.path.dirname(f.path), natural_key(f.path)))
+        sources.append(Source(folder, files, total))
+    return sources
+
+
+def back_up(file, drive, started, progress=nothing, cancelled=nothing):
+    """Copy one file and check the copy. An older version moves to `Replaced`."""
+    os.makedirs(os.path.dirname(file.target), exist_ok=True)
+    folder, name = os.path.split(file.target)
+    part = os.path.join(folder, f".{name}.part")
+    copy_data(file.path, part, file.size, progress, cancelled, check=True)
+    if os.path.lexists(file.target):
+        top = os.path.join(drive, BACKUP)
+        old = os.path.join(top, REPLACED, started.strftime("%Y-%m-%d %H.%M.%S"), os.path.relpath(file.target, top))
+        os.makedirs(os.path.dirname(old), exist_ok=True)
+        os.rename(file.target, old)
+    os.rename(part, file.target)
+    return file.target
+
+
+def watch_drive(path):
+    """Let systemd run `rawglance --offer-backup` whenever the drive is mounted.
+
+    That way nothing has to run in the background to wait for it.
+    """
+    mount = subprocess.run(["systemd-escape", "--path", "--suffix=mount", path],
+                           check=True, capture_output=True, text=True).stdout.strip()
+    folder = os.path.join(GLib.get_user_config_dir(), "systemd", "user")
+    unit = os.path.join(folder, SERVICE)
+    program = shutil.which("rawglance") or os.path.abspath(__file__)
+
+    def systemctl(*args):
+        subprocess.run(["systemctl", "--user", *args], check=True, capture_output=True)
+
+    if os.path.exists(unit):
+        systemctl("disable", SERVICE)  # the old drive
+    os.makedirs(folder, exist_ok=True)
+    with open(unit, "w", encoding="utf-8") as f:
+        f.write(f"""# Written by Rawglance when a backup drive is chosen
+[Unit]
+Description=Offer a photo backup when the backup drive is plugged in
+After={mount}
+
+[Service]
+Type=oneshot
+ExecStart="{program}" --offer-backup
+
+[Install]
+WantedBy={mount}
+""")
+    systemctl("daemon-reload")
+    systemctl("enable", SERVICE)
+
+
+def offer_backup():
+    """Show a notification if the drive that was just plugged in lacks photos."""
+    drive = mounted_drive(Settings.get("backup", "drive"))
+    if not drive:
+        return
+    files = [file for source in scan_backup(backup_folders(), drive) for file in source.files]
+    if not files:
+        return
+    text = f"{count(len(files), 'photo')} to back up, {GLib.format_size(sum(f.size for f in files))}"
+    button = {"label": GLib.Variant("s", "Back Up…"), "action": GLib.Variant("s", "app.backup")}
+    # Sent by hand rather than by the app, so that no window toolkit has to start.
+    Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+        "org.gtk.Notifications", "/org/gtk/Notifications", "org.gtk.Notifications", "AddNotification",
+        GLib.Variant("(ssa{sv})", (APP_ID, "backup", {
+            "title": GLib.Variant("s", f"“{os.path.basename(drive)}” Is Plugged In"),
+            "body": GLib.Variant("s", text),
+            "priority": GLib.Variant("s", "high"),
+            "default-action": GLib.Variant("s", "app.backup"),
+            "buttons": GLib.Variant("aa{sv}", [button]),
+        })), None, Gio.DBusCallFlags.NONE, -1, None)
 
 
 # ---------------------------------------------------------------- the picture
@@ -587,6 +776,7 @@ class Window(Adw.ApplicationWindow):
         for label, name in (("Follow System", "system"), ("Light", "light"), ("Dark", "dark")):
             theme.append(label, f"app.theme::{name}")
         extra = Gio.Menu()
+        extra.append("Back Up Photos…", "win.backup")
         extra.append("Keyboard Shortcuts", "win.shortcuts")
         menu = Gio.Menu()
         menu.append_section("Appearance", theme)
@@ -668,6 +858,7 @@ class Window(Adw.ApplicationWindow):
         for name, callback in {
             "open": self._on_open,
             "import": self._on_import,
+            "backup": self._on_backup,
             "close": lambda *_: self.close(),
             "previous": lambda *_: self.go(self.index - 1),
             "next": lambda *_: self.go(self.index + 1),
@@ -874,6 +1065,10 @@ class Window(Adw.ApplicationWindow):
         if not self.get_visible_dialog():
             ImportDialog(self).present(self)
 
+    def _on_backup(self, *_):
+        if not self.get_visible_dialog():
+            BackupDialog(self).present(self)
+
     def toast(self, text):
         self.toasts.add_toast(Adw.Toast(title=text))
 
@@ -881,7 +1076,8 @@ class Window(Adw.ApplicationWindow):
         dialog = Adw.ShortcutsDialog()
         for title, items in (
             ("Photos", (("Previous / next photo", "Left Right"), ("First / last photo", "Home End"),
-                        ("Open", "<Control>o"), ("Import from SD card", "<Control>i"))),
+                        ("Open", "<Control>o"), ("Import from SD card", "<Control>i"),
+                        ("Back up photos", "<Control>b"))),
             ("Zoom", (("Zoom in", "plus"), ("Zoom out", "minus"), ("Fit to window", "0"), ("100 %", "1"))),
             ("Window", (("Fullscreen", "F11"), ("Close", "<Control>w"))),
         ):
@@ -903,45 +1099,47 @@ class Window(Adw.ApplicationWindow):
         self.workers.shutdown(wait=False, cancel_futures=True)
 
 
-# ---------------------------------------------------------------- the import
+# ---------------------------------------------------------------- import and backup
 
 
-class ImportDialog(Adw.Dialog):
-    __gtype_name__ = "RawglanceImportDialog"
+class CopyDialog(Adw.Dialog):
+    """What importing and backing up have in common: look at a drive, let the
+    person choose, copy, and say how it went."""
 
-    def __init__(self, window):
-        super().__init__(title="Import from SD Card", content_width=500, content_height=600)
+    __gtype_name__ = "RawglanceCopyDialog"
+
+    icon = ""
+    looking = ""  # title while the drive is being read
+    unit = "file"
+    verb = "Copy"
+
+    def __init__(self, window, title):
+        super().__init__(title=title, content_width=500, content_height=600)
         self.window = window
-        self.folder = Settings.get("import", "folder") or os.path.join(
-            GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) or GLib.get_home_dir(), "Rawglance")
-        self.choices = []  # (check button, photos)
-        self.scan_number = 0
+        self.choices = []  # (check button, files)
+        self.scan_number = self.inhibitor = 0
         self.copying = self.cancelled = self.is_closed = False
 
         self.stack = Gtk.Stack()
-        busy = Adw.StatusPage(title="Looking for New Photos…")
+        busy = Adw.StatusPage(title=self.looking)
         busy.set_child(Adw.Spinner(width_request=48, height_request=48))
         self.stack.add_named(busy, "busy")
-        self.message = Adw.StatusPage(icon_name="media-flash-symbolic")
+        self.message = Adw.StatusPage()
         self.stack.add_named(self.message, "message")
         self.choose = Adw.Bin()
         self.stack.add_named(self.choose, "choose")
 
         self.progress = Gtk.ProgressBar(show_text=True)
         self.progress_page = Adw.StatusPage(title="Copying…")
-        cancel = Gtk.Button(label="Cancel", halign=Gtk.Align.CENTER)
-        cancel.add_css_class("pill")
-        cancel.connect("clicked", lambda *_: setattr(self, "cancelled", True))
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
         box.append(self.progress)
-        box.append(cancel)
+        box.append(self._pill("Cancel", lambda *_: setattr(self, "cancelled", True)))
         self.progress_page.set_child(box)
         self.stack.add_named(self.progress_page, "copying")
 
-        self.copy_button = Gtk.Button(halign=Gtk.Align.CENTER, margin_top=12, margin_bottom=12)
-        self.copy_button.add_css_class("pill")
-        self.copy_button.add_css_class("suggested-action")
-        self.copy_button.connect("clicked", self._on_copy)
+        self.copy_button = self._pill("", self._on_copy, "suggested-action")
+        self.copy_button.set_margin_top(12)
+        self.copy_button.set_margin_bottom(12)
         self.toolbars = Adw.ToolbarView(content=self.stack)
         self.header = Adw.HeaderBar()
         self.toolbars.add_top_bar(self.header)
@@ -953,6 +1151,14 @@ class ImportDialog(Adw.Dialog):
         self.connect("closed", self._on_closed)
         self.look()
 
+    @staticmethod
+    def _pill(label, callback, *css):
+        button = Gtk.Button(label=label, halign=Gtk.Align.CENTER)
+        for name in ("pill", *css):
+            button.add_css_class(name)
+        button.connect("clicked", callback)
+        return button
+
     def _on_closed(self, *_):
         self.is_closed = True
         for handler in self.handlers:
@@ -960,56 +1166,178 @@ class ImportDialog(Adw.Dialog):
 
     def _show(self, page):
         self.stack.set_visible_child_name(page)
-        self.toolbars.set_reveal_bottom_bars(page == "choose")
+        self.toolbars.set_reveal_bottom_bars(page == "choose" and bool(self.choices))
         self.set_can_close(page != "copying")
         self.header.set_show_end_title_buttons(page != "copying")
 
-    def _say(self, title, text, icon="media-flash-symbolic"):
-        self.message.set_title(title)
+    def _say(self, title, text, icon=None, button=None):
+        self.message.set_title(GLib.markup_escape_text(title))
         self.message.set_description(GLib.markup_escape_text(text))
-        self.message.set_icon_name(icon)
+        self.message.set_icon_name(icon or self.icon)
+        self.message.set_child(self._pill(*button) if button else None)
         self._show("message")
 
-    # looking
+    def _warn(self, title, text):
+        self._say(title, text, "dialog-warning-symbolic")
+
+    # looking; subclasses find the drive in look() and fill the page
+
+    def look(self):
+        raise NotImplementedError
+
+    def _scan(self, work, *args):
+        self.scan_number += 1
+        self._show("busy")
+        in_background(work, self._on_scan_done, self.scan_number, *args)
+
+    def _on_scan_done(self, result, number, *args):
+        if self.is_closed or number != self.scan_number or self.copying:
+            return
+        self.choices = []
+        if isinstance(result, Exception):
+            self._warn("Can’t Read Everything", describe(result))
+        else:
+            self._on_scanned(result, *args)
+
+    def _show_choices(self, *groups):
+        page = Adw.PreferencesPage()
+        for group in groups:
+            page.add(group)
+        self.choose.set_child(page)
+        self._update_copy_button()
+        self._show("choose")
+
+    @staticmethod
+    def _target_group(title, subtitle, on_change):
+        group = Adw.PreferencesGroup()
+        row = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle=GLib.markup_escape_text(subtitle))
+        change = Gtk.Button(label="Change…", valign=Gtk.Align.CENTER)
+        change.connect("clicked", on_change)
+        row.add_suffix(change)
+        group.add(row)
+        return group
+
+    def _choice_row(self, title, detail, files, selected=True):
+        text = f"{count(len(files), self.unit)}, {GLib.format_size(sum(f.size for f in files))}{detail}"
+        row = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle=GLib.markup_escape_text(text))
+        check = Gtk.CheckButton(active=selected, valign=Gtk.Align.CENTER)
+        check.connect("toggled", lambda *_: self._update_copy_button())
+        row.add_prefix(check)
+        row.set_activatable_widget(check)
+        self.choices.append((check, files))
+        return row
+
+    def _chosen(self):
+        return [f for check, files in self.choices if check.get_active() for f in files]
+
+    def _update_copy_button(self):
+        n = len(self._chosen())
+        self.copy_button.set_sensitive(n > 0)
+        self.copy_button.set_label(f"{self.verb} {count(n, self.unit.title())}" if n else self.verb)
+
+    # copying
+
+    def _copy(self, files, folder, copy_one, gone):
+        """Copy `files`; `gone()` tells why it is pointless to go on, or None."""
+        total = sum(f.size for f in files)
+        self.copying, self.cancelled = True, False
+        app = self.window.get_application()
+        self.inhibitor = app.inhibit(self.window, Gtk.ApplicationInhibitFlags.SUSPEND
+                                     | Gtk.ApplicationInhibitFlags.LOGOUT, "Copying photos")
+        self.progress.set_fraction(0)
+        self.progress.set_text("")
+        self.progress_page.set_description(GLib.markup_escape_text(
+            f"{count(len(files), self.unit)} to {tilde(folder)}"))
+        self._show("copying")
+        state = {"bytes": 0, "drawn": 0.0}
+
+        def advance(size):
+            state["bytes"] += size
+            now = time.monotonic()
+            if now - state["drawn"] > 0.1:
+                state["drawn"] = now
+                GLib.idle_add(self._on_progress, state["bytes"], total)
+
+        def work():
+            copied, failed = [], []
+            os.makedirs(folder, exist_ok=True)
+            free = shutil.disk_usage(folder).free
+            if free < total:
+                raise OSError(errno.ENOSPC, f"This needs {GLib.format_size(total)}, "
+                                            f"but only {GLib.format_size(free)} is free")
+            for file in files:
+                try:
+                    copied.append(copy_one(file, advance, lambda: self.cancelled))
+                except Cancelled:
+                    break
+                except OSError as e:
+                    reason = gone()
+                    failed.append((os.path.basename(file.path), reason or describe(e)))
+                    if reason or e.errno == errno.ENOSPC:
+                        break  # the others would fail as well
+            return copied, failed
+
+        in_background(work, self._on_copied, len(files))
+
+    def _on_progress(self, done, total):
+        if self.copying:
+            self.progress.set_fraction(min(done / total, 1.0) if total else 1.0)
+            self.progress.set_text(f"{GLib.format_size(done)} of {GLib.format_size(total)}")
+        return GLib.SOURCE_REMOVE
+
+    def _on_copied(self, result, wanted):
+        self.copying = False
+        self.window.get_application().uninhibit(self.inhibitor)
+        if isinstance(result, Exception):
+            self._warn("Nothing Was Copied", describe(result))
+            return
+        copied, failed = result
+        self._after_copy(copied, len(copied) == wanted)
+        title = f"{len(copied)} of {count(wanted, self.unit.title())} Copied"
+        if failed:
+            name, reason = failed[0]
+            more = f" and {len(failed) - 1} more" if len(failed) > 1 else ""
+            self._warn(title, f"Problem with {name}{more}: {reason}")
+        elif len(copied) < wanted:
+            self._say(title, "You cancelled the rest.")
+
+    def _after_copy(self, copied, complete):
+        raise NotImplementedError
+
+
+class ImportDialog(CopyDialog):
+    __gtype_name__ = "RawglanceImportDialog"
+
+    icon = "media-flash-symbolic"
+    looking = "Looking for New Photos…"
+    unit = "photo"
+
+    def __init__(self, window):
+        self.folder = originals_folder()
+        super().__init__(window, "Import from SD Card")
 
     def look(self):
         if self.copying:
             return
-        self.scan_number += 1
         cards = mounted_cards()
-        if not cards:
+        if cards:
+            self._scan(lambda: scan_cards(cards, self.folder, last_copied()))
+        else:
+            self.scan_number += 1  # forget a scan that is still running
             self._say("No SD Card Found", "Plug in the card from your camera. It appears here by itself.")
-            return
-        self._show("busy")
-        in_background(lambda: scan_cards(cards, self.folder, last_copied()), self._on_scanned, self.scan_number)
 
-    def _on_scanned(self, result, number):
-        if self.is_closed or number != self.scan_number:
-            return
-        if isinstance(result, Exception):
-            self._say("Can’t Read the Card", str(result), "dialog-warning-symbolic")
-            return
-        self.choices = []
-        page = Adw.PreferencesPage()
-        target = Adw.PreferencesGroup()
-        row = Adw.ActionRow(title="Copy to", subtitle=GLib.markup_escape_text(tilde(self.folder)))
-        change = Gtk.Button(label="Change…", valign=Gtk.Align.CENTER)
-        change.connect("clicked", self._on_change_folder)
-        row.add_suffix(change)
-        target.add(row)
-        page.add(target)
-        page.add(self._day_group("New Photos", "" if result.new else "Everything on the card is already copied"
-                                 if not result.older else "Nothing newer than your last photo", result.new, True))
-        if result.older:
-            page.add(self._day_group("Older, Not in Your Folder", "You may have skipped or deleted these on purpose",
-                                     result.older, False))
-        if result.others:
+    def _on_scanned(self, scan):
+        groups = [self._target_group("Copy to", tilde(self.folder), self._on_change_folder)]
+        nothing_new = "Nothing newer than your last photo" if scan.older else "Everything on the card is already copied"
+        groups.append(self._day_group("New Photos", "" if scan.new else nothing_new, scan.new, True))
+        if scan.older:
+            groups.append(self._day_group("Older, Not in Your Folder",
+                                          "You may have skipped or deleted these on purpose", scan.older, False))
+        if scan.others:
             kinds = ", ".join(count(n, kind if kind == "video" else f"{kind} file") for kind, n in
-                              sorted(result.others.items()))
-            page.add(Adw.PreferencesGroup(description=f"Also on the card, not copied by Rawglance: {kinds}"))
-        self.choose.set_child(page)
-        self._update_copy_button()
-        self._show("choose")
+                              sorted(scan.others.items()))
+            groups.append(Adw.PreferencesGroup(description=f"Also on the card, not copied by Rawglance: {kinds}"))
+        self._show_choices(*groups)
 
     def _day_group(self, title, description, photos, selected):
         group = Adw.PreferencesGroup(title=title, description=description)
@@ -1019,24 +1347,8 @@ class ImportDialog(Adw.Dialog):
         for day, found in reversed(days.items()):
             names = [os.path.splitext(os.path.basename(p.path))[0] for p in found]
             names = names[0] if len(names) == 1 else f"{names[0]} to {names[-1]}"
-            row = Adw.ActionRow(title=day, subtitle=GLib.markup_escape_text(
-                f"{count(len(found))}, {GLib.format_size(sum(p.size for p in found))} · {names}"))
-            check = Gtk.CheckButton(active=selected, valign=Gtk.Align.CENTER)
-            check.connect("toggled", lambda *_: self._update_copy_button())
-            row.add_prefix(check)
-            row.set_activatable_widget(check)
-            group.add(row)
-            self.choices.append((check, found))
+            group.add(self._choice_row(day, f" · {names}", found, selected))
         return group
-
-    def _chosen(self):
-        photos = [p for check, found in self.choices if check.get_active() for p in found]
-        return sorted(photos, key=lambda p: p.taken)
-
-    def _update_copy_button(self):
-        n = len(self._chosen())
-        self.copy_button.set_sensitive(n > 0)
-        self.copy_button.set_label(f"Copy {count(n, 'Photo')}" if n else "Copy")
 
     def _on_change_folder(self, *_):
         dialog = Gtk.FileDialog(title="Folder for Your Photos")
@@ -1056,78 +1368,174 @@ class ImportDialog(Adw.Dialog):
 
         dialog.select_folder(self.window, None, chosen)
 
-    # copying
-
     def _on_copy(self, *_):
-        photos = self._chosen()
-        total = sum(p.size for p in photos)
-        self.copying, self.cancelled = True, False
-        self.progress.set_fraction(0)
-        self.progress.set_text("")
-        self.progress_page.set_description(f"{count(len(photos))} to {GLib.markup_escape_text(tilde(self.folder))}")
-        self._show("copying")
-        state = {"bytes": 0, "drawn": 0.0}
+        photos = sorted(self._chosen(), key=lambda p: p.taken)
+        cards = {p.card for p in photos}
 
-        def advance(size):
-            state["bytes"] += size
-            now = time.monotonic()
-            if now - state["drawn"] > 0.1:
-                state["drawn"] = now
-                GLib.idle_add(self._on_progress, state["bytes"], total)
+        def copy_one(photo, progress, cancelled):
+            path = copy_photo(photo, self.folder, progress, cancelled)
+            before = last_copied()
+            if before is None or photo.taken > before:
+                Settings.set("import", "last-copied", photo.taken.isoformat())
+            return path
 
-        def work():
-            copied, failed = [], []
-            os.makedirs(self.folder, exist_ok=True)
-            free = os.statvfs(self.folder)
-            free = free.f_bavail * free.f_frsize
-            if free < total:
-                raise OSError(errno.ENOSPC, f"The photos need {GLib.format_size(total)}, "
-                                            f"but only {GLib.format_size(free)} is free")
-            for photo in photos:
-                try:
-                    copied.append(copy_photo(photo, self.folder, advance, lambda: self.cancelled))
-                except Cancelled:
-                    break
-                except OSError as e:
-                    removed = not os.path.isdir(os.path.join(photo.card, "DCIM"))
-                    reason = "The SD card was removed" if removed else e.strerror or str(e)
-                    failed.append((os.path.basename(photo.path), reason))
-                    if removed or e.errno == errno.ENOSPC:
-                        break  # the other photos would fail as well
-                else:
-                    before = last_copied()
-                    if before is None or photo.taken > before:
-                        Settings.set("import", "last-copied", photo.taken.isoformat())
-            return copied, failed
+        def gone():
+            if not all(os.path.isdir(os.path.join(card, "DCIM")) for card in cards):
+                return "The SD card was removed"
 
-        in_background(work, self._on_copied, len(photos))
+        self._copy(photos, self.folder, copy_one, gone)
 
-    def _on_progress(self, done, total):
-        if self.copying:
-            self.progress.set_fraction(min(done / total, 1.0))
-            self.progress.set_text(f"{GLib.format_size(done)} of {GLib.format_size(total)}")
-        return GLib.SOURCE_REMOVE
-
-    def _on_copied(self, result, wanted):
-        self.copying = False
-        if isinstance(result, Exception):
-            self._say("Nothing Was Copied", getattr(result, "strerror", None) or str(result),
-                      "dialog-warning-symbolic")
-            return
-        copied, failed = result
+    def _after_copy(self, copied, complete):
         if copied:
             self.window.open_paths(copied)
-        if len(copied) == wanted:
+        if complete:
             self._show("message")  # makes the dialog closable again
             self.close()
             self.window.toast(f"{count(len(copied))} copied")
-        elif failed:
-            name, reason = failed[0]
-            more = f" and {len(failed) - 1} more" if len(failed) > 1 else ""
-            self._say(f"{len(copied)} of {wanted} Photos Copied", f"Problem with {name}{more}: {reason}",
-                      "dialog-warning-symbolic")
+
+
+class BackupDialog(CopyDialog):
+    __gtype_name__ = "RawglanceBackupDialog"
+
+    icon = "drive-harddisk-usb-symbolic"
+    looking = "Comparing with the Backup…"
+    verb = "Back Up"
+
+    def __init__(self, window):
+        self.drive = None
+        self.choosing_drive = False
+        super().__init__(window, "Back Up Photos")
+
+    def look(self):
+        if self.copying:
+            return
+        self.scan_number += 1  # forget a scan that is still running
+        self.choices = []
+        uuid = Settings.get("backup", "drive")
+        self.drive = mounted_drive(uuid)
+        if self.choosing_drive or not uuid:
+            self._show_drives()
+        elif self.drive:
+            drive = self.drive
+            self._scan(lambda: scan_backup(backup_folders(), drive))
         else:
-            self._say(f"{len(copied)} of {wanted} Photos Copied", "You cancelled the rest.")
+            self._say(f"“{Settings.get('backup', 'name')}” Isn’t Plugged In", "It appears here by itself.",
+                      button=("Use Another Drive…", self._on_change_drive))
+
+    # which drive
+
+    def _on_change_drive(self, *_):
+        self.choosing_drive = True
+        self.look()
+
+    def _show_drives(self):
+        group = Adw.PreferencesGroup(title="Where Should the Backup Go?",
+                                     description="Rawglance offers a backup each time you plug this drive in")
+        cards, found = mounted_cards(), 0
+        for mount in self.monitor.get_mounts():
+            path = mount.get_root().get_path()
+            if not path or mount.is_shadowed() or path in cards or not os.access(path, os.W_OK):
+                continue
+            uuid = drive_id(path)
+            if uuid:
+                found += 1
+                free = GLib.format_size(shutil.disk_usage(path).free)
+                row = Adw.ActionRow(title=GLib.markup_escape_text(mount.get_name()), subtitle=f"{free} free",
+                                    activatable=True)
+                row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+                row.connect("activated", self._on_drive_chosen, uuid, path)
+                group.add(row)
+        if found:
+            self._show_choices(group)
+        else:
+            self._say("No Drive Found", "Plug in the drive you want to use for backups.")
+
+    def _on_drive_chosen(self, _row, uuid, path):
+        self.choosing_drive = False
+        use_drive(uuid, path)
+        self.look()
+
+    # what to copy
+
+    def _on_scanned(self, sources):
+        name = os.path.basename(self.drive)
+        if not any(source.files for source in sources):
+            total = sum(source.total for source in sources)
+            if total:
+                self._say("Everything Is Backed Up", f"All {count(total, 'file')} are on “{name}”.",
+                          "object-select-symbolic", ("Eject Drive", self._on_eject))
+            else:
+                self._warn("No Photos Found", "There is nothing to back up yet.")
+            return
+        free = GLib.format_size(shutil.disk_usage(self.drive).free)
+        group = Adw.PreferencesGroup(title="New or Changed", description="Nothing is ever deleted from the backup")
+        for source in sources:
+            if source.files:
+                group.add(self._choice_row(os.path.basename(source.path), "", source.files))
+        self._show_choices(self._target_group(f"Back up to “{name}”", f"{free} free, folder “{BACKUP}”",
+                                              self._on_change_drive), group)
+
+    def _on_copy(self, *_):
+        drive, started = self.drive, datetime.now()
+
+        def gone():
+            try:
+                if not os.path.ismount(drive):
+                    return "The drive was removed"
+                if os.statvfs(drive).f_flag & os.ST_RDONLY:
+                    return "The drive can only be read"
+            except OSError:
+                return "The drive no longer answers"
+
+        self._copy(self._chosen(), os.path.join(drive, BACKUP),
+                   lambda file, *rest: back_up(file, drive, started, *rest), gone)
+
+    def _after_copy(self, copied, complete):
+        if complete:
+            self._say("Backup Complete", f"{count(len(copied), 'file')} copied and checked.",
+                      "object-select-symbolic", ("Eject Drive", self._on_eject))
+
+    def _on_eject(self, button):
+        mount = next((m for m in self.monitor.get_mounts() if m.get_root().get_path() == self.drive), None)
+        if not mount:
+            return
+        button.set_sensitive(False)
+        name, disk = mount.get_name(), mount.get_drive()
+        # The same choice that the Files app makes; stopping also cuts the power.
+        if mount.can_eject():
+            eject, finish = mount.eject_with_operation, mount.eject_with_operation_finish
+        elif disk and disk.can_stop():
+            eject, finish = disk.stop, disk.stop_finish
+        else:
+            eject, finish = mount.unmount_with_operation, mount.unmount_with_operation_finish
+
+        def done(_source, result):
+            try:
+                finish(result)
+            except GLib.Error as e:
+                button.set_sensitive(True)
+                self.window.toast(f"“{name}” can’t be ejected: {e.message}")
+                return
+            self.close()
+            self.window.toast(f"You can unplug “{name}” now")
+
+        eject(Gio.MountUnmountFlags.NONE, Gtk.MountOperation(parent=self.window), None, done)
+
+
+def use_drive(uuid, path):
+    """Remember the backup drive and offer a backup when it is plugged in."""
+    Settings.set("backup", "drive", uuid)
+    Settings.set("backup", "name", os.path.basename(path))
+    try:
+        watch_drive(path)
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"rawglance: no offer when plugged in: {e}", file=sys.stderr)
+
+
+def describe(error):
+    if isinstance(error, OSError) and error.strerror:
+        return f"{error.strerror}: {error.filename}" if error.filename else error.strerror
+    return str(error)
 
 
 def last_copied():
@@ -1187,6 +1595,7 @@ THEMES = {
 KEYS = {
     "win.open": ["<Control>o"],
     "win.import": ["<Control>i"],
+    "win.backup": ["<Control>b"],
     "win.close": ["<Control>w", "<Control>q"],
     "win.previous": ["Left", "Page_Up"],
     "win.next": ["Right", "Page_Down"],
@@ -1226,6 +1635,14 @@ class App(Adw.Application):
         action = Gio.SimpleAction.new_stateful("theme", GLib.VariantType.new("s"), GLib.Variant("s", theme))
         action.connect("change-state", self._on_theme)
         self.add_action(action)
+        action = Gio.SimpleAction.new("backup", None)  # what the notification calls
+        action.connect("activate", self._on_backup)
+        self.add_action(action)
+
+    def _on_backup(self, *_):
+        window = self.get_active_window() or Window(self)
+        window.present()
+        window.actions["backup"].activate(None)
 
     def _apply_colours(self, *_):
         self.css.load_from_string(CSS.format(**COLOURS[self.style.get_dark()]))
@@ -1247,4 +1664,6 @@ class App(Adw.Application):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--offer-backup"]:
+        sys.exit(offer_backup())
     sys.exit(App().run(sys.argv))

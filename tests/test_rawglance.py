@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from datetime import datetime
+from unittest import mock
 
 sys.dont_write_bytecode = True
 source = os.path.join(os.path.dirname(__file__), "..", "rawglance.py")
@@ -255,6 +256,105 @@ class Importing(Files):
         with self.assertRaises(rawglance.Cancelled):
             self.copy(cancelled=lambda: True)
         self.assertEqual(os.listdir(os.path.join(self.photos, "21.12.2026")), [])
+
+
+class BackingUp(Files):
+    def setUp(self):
+        super().setUp()
+        self.drive = os.path.join(self.folder, "drive")
+        self.originals = os.path.join(self.folder, "originals")
+        for path in (self.drive, os.path.join(self.originals, "24.12.2026")):
+            os.makedirs(path)
+
+    def original(self, name, data, when=1.7e9):
+        path = self.write(os.path.join("originals", "24.12.2026", name), data)
+        os.utime(path, (when, when))
+        return path
+
+    def on_drive(self):
+        """{path inside the backup: content}, hidden leftovers included."""
+        found, top = {}, os.path.join(self.drive, "Photo Backup")
+        for where, _dirs, names in os.walk(top):
+            for name in names:
+                with open(os.path.join(where, name), "rb") as f:
+                    found[os.path.relpath(os.path.join(where, name), top)] = f.read()
+        return found
+
+    def missing(self):
+        (source,) = rawglance.scan_backup([self.originals], self.drive)
+        return source.files
+
+    def back_up(self, **options):
+        for file in self.missing():
+            rawglance.back_up(file, self.drive, datetime(2026, 12, 26, 11, 30), **options)
+
+    def test_copies_what_is_missing_once(self):
+        self.original("DSC1.ARW", b"one" * 3_000_000)
+        self.back_up()
+        self.assertEqual(self.on_drive(), {"originals/24.12.2026/DSC1.ARW": b"one" * 3_000_000})
+        self.assertEqual(self.missing(), [])
+        self.original("DSC2.ARW", b"two")
+        self.assertEqual([os.path.basename(f.path) for f in self.missing()], ["DSC2.ARW"])
+
+    def test_hidden_files_and_links_are_left_out(self):
+        self.original(".DSC1.ARW.part", b"half")
+        os.symlink("/etc/hostname", os.path.join(self.originals, "link"))
+        self.assertEqual(self.missing(), [])
+
+    def test_a_changed_file_keeps_its_older_version(self):
+        self.original("a.png", b"first")
+        self.back_up()
+        self.original("a.png", b"again", when=1.7e9 + 60)
+        self.back_up()
+        self.assertEqual(self.on_drive(), {
+            "originals/24.12.2026/a.png": b"again",
+            "Replaced/2026-12-26 11.30.00/originals/24.12.2026/a.png": b"first"})
+
+    def test_deleted_originals_stay_in_the_backup(self):
+        path = self.original("DSC1.ARW", b"one")
+        self.back_up()
+        os.remove(path)
+        self.back_up()
+        self.assertEqual(len(self.on_drive()), 1)
+
+    def test_a_cancelled_copy_leaves_nothing_behind(self):
+        self.original("DSC1.ARW", b"one")
+        with self.assertRaises(rawglance.Cancelled):
+            self.back_up(cancelled=lambda: True)
+        self.assertEqual(self.on_drive(), {})
+
+    def test_a_copy_that_differs_on_the_drive_is_refused(self):
+        self.original("a.png", b"first")
+        self.back_up()
+        self.original("a.png", b"again", when=1.7e9 + 60)
+
+        def damage(fd, *_args):
+            with open(f"/proc/self/fd/{fd}", "r+b") as f:
+                f.write(b"X")
+
+        with mock.patch.object(os, "posix_fadvise", damage), self.assertRaisesRegex(OSError, "differs"):
+            self.back_up()
+        self.assertEqual(self.on_drive(), {"originals/24.12.2026/a.png": b"first"})
+
+    @unittest.skipIf(os.getuid() == 0, "root can read everything")
+    def test_an_unreadable_folder_is_an_error(self):
+        locked = os.path.join(self.originals, "24.12.2026")
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o700)
+        with self.assertRaises(PermissionError):
+            self.missing()
+
+    def test_export_folders_are_found_by_pattern(self):
+        for name in ("Export 2", "Export 10", "Other"):
+            os.makedirs(os.path.join(self.folder, name))
+        values = {("import", "folder"): self.originals, ("backup", "exports"): os.path.join(self.folder, "Export*")}
+        with mock.patch.object(rawglance.Settings, "get", lambda *key: values.get(key)):
+            self.assertEqual([os.path.basename(p) for p in rawglance.backup_folders()],
+                             ["originals", "Export 2", "Export 10"])
+
+    def test_no_drive(self):
+        for uuid in (None, "", "0000-0000"):
+            self.assertIsNone(rawglance.mounted_drive(uuid))
 
 
 @unittest.skipUnless(Gtk.init_check(), "needs a display")

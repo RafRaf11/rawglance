@@ -12,16 +12,21 @@ data=${XDG_DATA_HOME:-$HOME/.local/share}
 apps=$data/applications
 icons=$data/icons/hicolor/scalable/apps
 previews=$data/thumbnailers
+services=$data/dbus-1/services
 type=image/x-sony-arw
 
 refresh() {
     update-desktop-database "$apps" 2>/dev/null || true
     touch "$data/icons/hicolor"
+    gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
+        -m org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || true
 }
 
 case "${1:-}" in
 --uninstall)
-    rm -f "$bin/rawglance" "$apps/$id.desktop" "$icons/$id.svg" "$previews/$id.thumbnailer"
+    rm -f "$bin/rawglance" "$apps/$id.desktop" "$icons/$id.svg" "$previews/$id.thumbnailer" "$services/$id.service"
+    systemctl --user disable rawglance-backup.service 2>/dev/null || true
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/rawglance-backup.service"
     refresh
     echo "Rawglance is removed. Your settings stay in ~/.config/rawglance."
     exit 0 ;;
@@ -44,7 +49,9 @@ fi
 before=$(xdg-mime query default $type 2>/dev/null || true)
 install -Dm755 "$here/rawglance.py" "$bin/rawglance"
 install -Dm644 "$here/data/$id.svg" "$icons/$id.svg"
-mkdir -p "$apps"
+mkdir -p "$apps" "$services"
+# Lets a click on the backup notification start the app.
+printf '[D-BUS Service]\nName=%s\nExec="%s" --gapplication-service\n' "$id" "$bin/rawglance" >"$services/$id.service"
 sed "s|^Exec=rawglance|Exec=\"$bin/rawglance\"|" "$here/data/$id.desktop" >"$apps/$id.desktop"
 refresh
 

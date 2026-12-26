@@ -29,7 +29,8 @@
 - **Previews in the Files app** instead of the generic picture icon.
 - **Follows the system's light or dark setting**, or stays on the one you pick in the menu.
 - **Imports new photos from an SD card** into one folder per day.
-- **Never changes a photo**, and never writes to the card.
+- **Backs up originals and exports** to an external drive, and offers it when you plug the drive in.
+- **Never changes a photo**, never writes to the card, and never deletes from the backup.
 
 ## How it works
 
@@ -56,6 +57,27 @@ choose. Photos you already have are skipped, wherever they are in that folder.
 - JPEG, HEIF and video files are counted but **not copied**. Look at that line before you format
   the card.
 
+## Backing up to an external drive
+
+Choose **Back Up Photos…** in the menu (`Ctrl+B`) and pick a drive once. From then on, a notification
+offers the backup whenever you plug that drive in and something on it is missing.
+
+- **What:** your photo folder and every folder that matches `LightCraft Export*` in your Pictures
+  folder. For other export folders, set a pattern in `~/.config/rawglance/settings.ini`:
+
+      [backup]
+      exports=~/Pictures/My Exports*
+
+- **Where:** the folder `Photo Backup` on the drive, with the same folder names. To restore, copy
+  them back.
+- **Only new and changed files are copied**, and each copy is read back from the drive and compared.
+- **Nothing is deleted.** Photos you delete on the computer stay in the backup, and when a file has
+  changed, its older version moves to `Photo Backup/Replaced`.
+- LightCraft's own library, with your edits, is not included.
+
+Nothing runs in the background to wait for the drive: systemd starts Rawglance's check when the drive
+is mounted (`rawglance-backup.service`).
+
 ## Install
 
 Needs GTK 4, libadwaita 1.8 or newer, and Python's GObject bindings. Developed and tested on
@@ -80,6 +102,7 @@ make it Rawglance, run `./install.sh --default`. `./install.sh --uninstall` remo
 | First / last photo | `Home` / `End` |
 | Fullscreen | `F11` or `F`, `Esc` to leave |
 | Import from SD card | `Ctrl+I` |
+| Back up photos | `Ctrl+B` |
 | Open / close | `Ctrl+O` / `Ctrl+W`, or drop files on the window |
 
 ## Tests
